@@ -93,6 +93,21 @@ class Activity(unittest.TestCase):
         self.assertEqual(dl.physical_drive_index("/dev/sdc"), 2)
         self.assertIsNone(dl.physical_drive_index("/dev/nvme0"))
 
+    def test_bays(self):
+        import importlib, sys, types
+        for name in ("psutil", "serial", "serial.tools", "serial.tools.list_ports"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+        dl = importlib.import_module("drivelights")
+        ssd = {"serial": "S0", "hdd": False}
+        a, b, c = ({"serial": s, "hdd": True} for s in ("A", "B", "C"))
+        drives = [ssd, a, b, c]
+
+        # auto: spinning drives only, rest of the 4 bays empty
+        self.assertEqual(dl.assign_bays({"bays": []}, drives), [a, b, c, None])
+        # configured: order kept, "" is an empty bay, unplugged drive is MISSING
+        self.assertEqual(dl.assign_bays({"bays": ["C", "", "X"]}, drives),
+                         [c, None, dl.MISSING, None])
+
 
 if __name__ == "__main__":
     unittest.main()

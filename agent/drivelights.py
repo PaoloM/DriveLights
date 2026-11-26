@@ -2,7 +2,8 @@
 
 - Every few minutes, reads SMART from each bay's drive with smartctl and sends a
   health code (see health.py) to the D1 mini.
-- About 20 times a second, reads per-disk I/O counters and flickers the activity LEDs.
+- About 20 times a second, reads per-disk I/O counters and sends each bay's activity
+  level, which the board shows as a blue flicker.
 
 Needs admin rights (Windows only allows SMART passthrough to administrators).
 
@@ -35,8 +36,9 @@ HERE = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("PROGRAMDATA", HERE)) / "DriveLights"
 
 DEFAULTS = {
-    # Drive serial numbers in bay order (left to right). Empty: the first spinning
-    # drives smartctl finds, in device order. Run --list to see serials.
+    # Up to 4 drive serial numbers in bay order (left to right); use "" for an empty
+    # bay. Empty list: the first spinning drives smartctl finds, in device order.
+    # Run --list to see serials.
     "bays": [],
     # COM port of the D1 mini, e.g. "COM5". Empty: auto-detect.
     "port": "",
@@ -49,7 +51,9 @@ DEFAULTS = {
     "brightness": 160,
 }
 
-BAY_COUNT = 2
+BAY_COUNT = 4
+# A configured bay whose drive isn't connected (shows purple, like an unreadable drive)
+MISSING = "missing"
 ACTIVITY_HZ = 20
 HEALTH_RESEND_S = 5
 # USB-serial chips found on D1 mini boards and clones: CH340, CP210x, FTDI
@@ -136,10 +140,11 @@ def discover(cfg):
 
 
 def assign_bays(cfg, drives):
-    """List of BAY_COUNT entries, each a drive dict or None when that bay is empty."""
+    """List of BAY_COUNT entries: a drive dict, MISSING for a configured drive that
+    isn't connected, or None for an empty bay (its lights stay dark)."""
     if cfg["bays"]:
         by_serial = {d["serial"]: d for d in drives}
-        bays = [by_serial.get(s) for s in cfg["bays"][:BAY_COUNT]]
+        bays = [by_serial.get(s, MISSING) if s else None for s in cfg["bays"][:BAY_COUNT]]
     else:
         bays = [d for d in drives if d["hdd"]][:BAY_COUNT]
     return (bays + [None] * BAY_COUNT)[:BAY_COUNT]
@@ -205,7 +210,7 @@ class Agent:
         self.state_path = state_path
         self.state = load_json(state_path, {"baselines": {}, "last_awake": {}})
         self.bays = [None] * BAY_COUNT
-        self.codes = ["u"] * BAY_COUNT
+        self.codes = ["-"] * BAY_COUNT
         self.lock = threading.Lock()
 
     def check_once(self):
@@ -214,7 +219,11 @@ class Agent:
         codes = []
         for i, drive in enumerate(bays):
             if drive is None:
+                codes.append("-")
+                continue
+            if drive == MISSING:
                 codes.append("u")
+                log.info("bay %d: configured drive %s not found", i + 1, self.cfg["bays"][i])
                 continue
             code, reasons = self.check_drive(drive)
             codes.append(code)
@@ -280,7 +289,8 @@ class Agent:
                 io = psutil.disk_io_counters(perdisk=True) or {}
                 levels = []
                 for drive in bays:
-                    key = f"PhysicalDrive{drive['index']}" if drive and drive["index"] is not None else None
+                    known = isinstance(drive, dict) and drive["index"] is not None
+                    key = f"PhysicalDrive{drive['index']}" if known else None
                     cur = io.get(key)
                     old = prev_io.get(key)
                     if cur and old:
@@ -331,7 +341,7 @@ def cmd_list(cfg, state_path):
 def cmd_ack(cfg, state_path):
     state = load_json(state_path, {"baselines": {}, "last_awake": {}})
     for d in assign_bays(cfg, discover(cfg)):
-        if not d:
+        if not isinstance(d, dict):
             continue
         data = run_smartctl(cfg, "-a", d["dev"])  # wakes the drive on purpose
         if data:

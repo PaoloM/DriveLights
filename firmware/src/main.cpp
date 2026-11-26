@@ -1,24 +1,27 @@
 // DriveLights: front-panel drive bay lights for a 10" rack.
 //
-// A Wemos D1 mini, connected to Neuromancer over USB, drives two lights per bay:
-//   - a plain 3 mm activity LED, flickered by the PC agent from live disk I/O
-//   - an addressable RGB LED (PL9823 / WS2811-style), showing SMART health
+// A Wemos D1 mini, connected to Neuromancer over USB, drives one addressable RGB
+// pixel (cut from a 5 V WS2812B-type strip) per bay, for up to four bays:
+//   - dark while the drive is healthy and idle (or asleep, or the bay is empty)
+//   - flickering blue while the drive is reading or writing
+//   - solid red for a fault, solid amber for a warning, solid purple if unreadable
+//     (a busy faulty drive alternates blue flicker and red, then settles on red)
+//   - all bays breathing faint white when Neuromancer stops sending data
 //
 // Wiring (D1 mini):
-//   D5 (GPIO14) -> 220-330 ohm -> activity LED, bay 1 -> GND
-//   D6 (GPIO12) -> 220-330 ohm -> activity LED, bay 2 -> GND
-//   D4 (GPIO2)  -> 330 ohm -> DIN of RGB LED 1, DOUT of LED 1 -> DIN of LED 2
-//   5V / GND    -> RGB LED power, with a 100 uF cap across them near the LEDs
+//   D4 (GPIO2)  -> 330 ohm -> DI of pixel 1, then DO -> DI bay by bay
+//   5V / GND    -> + and G of every pixel, with a 100 uF cap across them near the first one
 // D4 is the only pin the NeoPixelBus UART1 method can use. The D1 mini's own blue
 // LED is on the same pin, so it blinks faintly whenever the colors update.
 //
 // Serial protocol, 115200 baud, one ASCII command per line:
 //   ?            -> replies "DRIVELIGHTS <version> <bays>" (the agent uses this to find the port)
-//   A <n> <n>    activity brightness per bay, 0-255. Lights hold for ACT_HOLD_MS, so the
-//                agent only needs to send while a disk is busy.
-//   H <c> <c>    health per bay: o=ok w=warn b=bad s=asleep u=unknown (smartctl failed).
+//   A <n> ...    activity level per bay, 0-255. Held for ACT_HOLD_MS, so the agent only
+//                needs to send while a disk is busy.
+//   H <c> ...    health per bay: o=ok w=warn b=bad s=asleep u=unknown (smartctl failed)
+//                -=no drive in this bay. Bays left out of the line count as "-".
 //                Must be refreshed within HEALTH_TIMEOUT_MS or every bay shows "no data".
-//   L <n>        RGB brightness ceiling, 0-255 (default 160)
+//   L <n>        brightness ceiling, 0-255 (default 160)
 //   T            lamp test
 // Unknown or malformed lines are ignored.
 
@@ -26,24 +29,27 @@
 #include <ESP8266WiFi.h>
 #include <NeoPixelBus.h>
 
-static const char *VERSION = "1.0";
-static const uint8_t BAYS = 2;
-static const uint8_t ACT_PINS[BAYS] = {D5, D6};
+static const char *VERSION = "2.0";
+static const uint8_t BAYS = 4;
 
-// PL9823 LEDs take RGB order. For WS2812B / SK6812 use NeoGrbFeature instead.
-typedef NeoRgbFeature ColorOrder;
+// WS2812B strip pixels are GRB order. If the power-up lamp test doesn't go red, green,
+// blue, try NeoRgbFeature (through-hole WS2811 / PL9823) or NeoBrgFeature.
+typedef NeoGrbFeature ColorOrder;
 static NeoPixelBus<ColorOrder, NeoEsp8266Uart1800KbpsMethod> strip(BAYS);
 
 static const uint32_t ACT_HOLD_MS = 120;
+static const uint32_t FLICKER_MS = 40;
 static const uint32_t HEALTH_TIMEOUT_MS = 30000;
 
-enum Health : uint8_t { H_NODATA, H_OK, H_WARN, H_BAD, H_SLEEP, H_UNKNOWN };
+enum Health : uint8_t { H_NODATA, H_OK, H_WARN, H_BAD, H_SLEEP, H_UNKNOWN, H_EMPTY };
 
-static Health health[BAYS] = {H_NODATA, H_NODATA};
+static Health health[BAYS] = {};
 static uint32_t healthAt = 0;
 static bool healthSeen = false;
-static uint8_t actLevel[BAYS] = {0, 0};
-static uint32_t actAt[BAYS] = {0, 0};
+static uint8_t actLevel[BAYS] = {};
+static uint32_t actAt[BAYS] = {};
+static bool flickerOn[BAYS] = {};
+static uint32_t flickerAt = 0;
 static uint8_t ceiling = 160;
 
 static char line[64];
@@ -56,7 +62,7 @@ static Health parseHealth(char c) {
     case 'b': return H_BAD;
     case 's': return H_SLEEP;
     case 'u': return H_UNKNOWN;
-    default:  return H_NODATA;
+    default:  return H_EMPTY;
   }
 }
 
@@ -74,29 +80,24 @@ static uint8_t triangle(uint32_t now, uint32_t periodMs) {
   return (v * 255) / half;
 }
 
-static RgbColor colorFor(Health h, uint32_t now) {
+// Status color when the drive isn't busy. Healthy and sleeping drives stay dark.
+static RgbColor statusColor(Health h, uint32_t now) {
   switch (h) {
-    case H_OK:      return scaled(0, 255, 0, 90);
+    case H_BAD:     return scaled(255, 0, 0, 255);
     case H_WARN:    return scaled(255, 110, 0, 200);
-    case H_BAD:     return (now % 1000) < 500 ? scaled(255, 0, 0, 255) : RgbColor(0);
-    case H_SLEEP:   return scaled(0, 255, 0, 14);
-    case H_UNKNOWN: return scaled(150, 0, 255, 120);
-    case H_NODATA:
-    default:        return scaled(0, 60, 255, 20 + (triangle(now, 3000) * 160) / 255);
+    case H_UNKNOWN: return scaled(150, 0, 255, 140);
+    case H_NODATA:  return scaled(255, 255, 255, 4 + (triangle(now, 4000) * 36) / 255);
+    default:        return RgbColor(0);
   }
 }
 
 static void lampTest() {
   const RgbColor seq[] = {RgbColor(255, 0, 0), RgbColor(0, 255, 0), RgbColor(0, 0, 255)};
   for (const RgbColor &c : seq) {
-    for (uint8_t i = 0; i < BAYS; i++) {
-      strip.SetPixelColor(i, c.Dim(ceiling));
-      analogWrite(ACT_PINS[i], 255);
-    }
+    strip.ClearTo(c.Dim(ceiling));
     strip.Show();
     delay(250);
   }
-  for (uint8_t i = 0; i < BAYS; i++) analogWrite(ACT_PINS[i], 0);
   strip.ClearTo(RgbColor(0));
   strip.Show();
 }
@@ -132,8 +133,7 @@ static void handleLine(const char *s, uint32_t now) {
       const char *p = s + 1;
       for (uint8_t i = 0; i < BAYS; i++) {
         while (*p == ' ') p++;
-        if (!*p) break;
-        health[i] = parseHealth(*p++);
+        health[i] = *p ? parseHealth(*p++) : H_EMPTY;
       }
       healthAt = now;
       healthSeen = true;
@@ -172,12 +172,6 @@ void setup() {
   WiFi.forceSleepBegin();
 
   Serial.begin(115200);
-  analogWriteRange(255);
-  analogWriteFreq(1000);
-  for (uint8_t i = 0; i < BAYS; i++) {
-    pinMode(ACT_PINS[i], OUTPUT);
-    analogWrite(ACT_PINS[i], 0);
-  }
   strip.Begin();
   lampTest();
   Serial.printf("\nDRIVELIGHTS %s %u\n", VERSION, BAYS);
@@ -189,12 +183,19 @@ void loop() {
 
   bool stale = !healthSeen || (now - healthAt) > HEALTH_TIMEOUT_MS;
 
+  // Re-roll the flicker every FLICKER_MS, like a disk LED: the busier the drive,
+  // the more of the time it's lit.
+  bool reroll = now - flickerAt >= FLICKER_MS;
+  if (reroll) flickerAt = now;
+
   for (uint8_t i = 0; i < BAYS; i++) {
     bool active = actLevel[i] && (now - actAt[i]) < ACT_HOLD_MS && !stale;
-    analogWrite(ACT_PINS[i], active ? actLevel[i] : 0);
-    strip.SetPixelColor(i, colorFor(stale ? H_NODATA : health[i], now));
+    if (reroll) flickerOn[i] = active && (uint8_t)random(256) < actLevel[i];
+    RgbColor c = flickerOn[i] && active ? scaled(0, 40, 255, actLevel[i])
+                                        : statusColor(stale ? H_NODATA : health[i], now);
+    strip.SetPixelColor(i, c);
   }
 
   if (strip.CanShow()) strip.Show();
-  delay(10);
+  delay(5);
 }
