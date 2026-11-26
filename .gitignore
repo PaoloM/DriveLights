@@ -1,0 +1,4 @@
+firmware/.pio/
+agent/.venv/
+agent/config.json
+__pycache__/

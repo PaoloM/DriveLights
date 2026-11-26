@@ -1,0 +1,10 @@
+{
+  "bays": [],
+  "port": "",
+  "smartctl": "C:\\Program Files\\smartmontools\\bin\\smartctl.exe",
+  "smartctl_args": [],
+  "smart_interval_s": 300,
+  "temp_warn_c": 46,
+  "temp_bad_c": 55,
+  "brightness": 160
+}
