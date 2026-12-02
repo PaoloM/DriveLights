@@ -1,12 +1,12 @@
 // DriveLights: front-panel drive bay lights for a 10" rack.
 //
-// A Wemos D1 mini, connected to Neuromancer over USB, drives one addressable RGB
+// A Wemos D1 mini, passed through over USB to freeside (a Windows VM), drives one addressable RGB
 // pixel (cut from a 5 V WS2812B-type strip) per bay, for up to four bays:
 //   - dark while the drive is healthy and idle (or asleep, or the bay is empty)
 //   - flickering blue while the drive is reading or writing
 //   - solid red for a fault, solid amber for a warning, solid purple if unreadable
 //     (a busy faulty drive alternates blue flicker and red, then settles on red)
-//   - all bays breathing faint white when Neuromancer stops sending data
+//   - all bays breathing faint white when freeside stops sending data
 //
 // Wiring (D1 mini):
 //   D4 (GPIO2)  -> 330 ohm -> DI of pixel 1, then DO -> DI bay by bay

@@ -1,4 +1,4 @@
-"""DriveLights agent: feeds the rack's bay lights from Neuromancer.
+"""DriveLights agent: feeds the rack's bay lights from freeside (Windows VM on Proxmox).
 
 - Every few minutes, reads SMART from each bay's drive with smartctl and sends a
   health code (see health.py) to the D1 mini.

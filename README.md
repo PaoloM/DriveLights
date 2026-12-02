@@ -4,8 +4,10 @@ Front-panel lights for up to four drives in the 10" rack: one RGB pixel per bay,
 WS2812B-type strip. It stays dark while everything is fine, so it only catches your eye when a
 drive is busy or something is wrong.
 
-A Wemos D1 mini in the rack drives the pixels. It's connected by USB to **Neuromancer**, where
-`agent/drivelights.py` reads SMART with smartctl and the I/O counters with psutil.
+A Wemos D1 mini in the rack drives the pixels. It's plugged into the Proxmox host (the
+ThinkCentre m920q) alongside the drives' USB adapters, and Proxmox passes all of them through to
+**freeside**, a Windows VM. On freeside, `agent/drivelights.py` reads SMART with smartctl and the
+I/O counters with psutil.
 
 ## What the lights mean
 
@@ -16,7 +18,7 @@ A Wemos D1 mini in the rack drives the pixels. It's connected by USB to **Neurom
 | Solid red | Back it up: pending or uncorrectable sectors, reallocated sectors growing, a failed self-test, SMART FAILED, or 55 °C+ |
 | Solid amber | Worth a look: a few reallocated sectors that aren't growing, CRC errors rising (usually the cable, adapter or 12 V brick, not the disk), command timeouts rising, or 46 °C+ |
 | Solid purple | smartctl couldn't read this drive, or a drive listed in `config.json` isn't connected |
-| Faint white breathing (every bay) | No data from Neuromancer for 30 s: PC off or asleep, or the agent isn't running |
+| Faint white breathing (every bay) | No data from freeside for 30 s: the VM is off or rebooting, or the agent isn't running |
 
 A busy drive with a fault flickers between blue and red, then settles on red when it goes idle.
 
@@ -56,7 +58,7 @@ data in and out.
   The D1 mini's own blue LED is on that pin and will blink faintly when colors change.
 - The D1 mini outputs 3.3 V data into 5 V pixels. It usually works over short wires. If the pixels
   flicker randomly or show wrong colors, add a 74AHCT125 level shifter on the data line.
-- Power comes from Neuromancer's USB port. Four pixels draw well under 100 mA at the default brightness.
+- Power comes from the m920q's USB port, so the board stays lit (breathing white) while freeside is down. Four pixels draw well under 100 mA at the default brightness.
 
 ## Parts (four bays)
 
@@ -79,10 +81,52 @@ pio run -t upload
 
 On power-up every pixel flashes red, green, blue, then breathes faint white until the agent connects.
 
+### 2. Pass the drives and the board through to freeside
 
-### 2. Install the agent on Neuromancer
+On the Proxmox host shell, list the USB devices:
 
-Copy the `agent` folder to Neuromancer (e.g. `C:\DriveLights`) and run this in an **admin** PowerShell there:
+```sh
+lsusb
+lsusb -t
+```
+
+The drive adapters show up as `174c:55aa ASMedia` (one per drive) and the D1 mini as
+`1a86:7523 QinHeng CH340` (or `10c4:ea60` for a CP210x clone).
+
+**Pass them through by port, not by ID.** All the drive adapters share one ID, and an ID-based
+mapping only grabs one of them. In the Proxmox web UI: freeside → Hardware → Add → USB Device →
+**Use USB Port**, once per adapter and once for the D1 mini. Tick **Use USB3** for the drive
+adapters. The same from the shell, with your VM ID and the bus-port paths `lsusb -t` shows:
+
+```sh
+qm set <vmid> -usb0 host=2-1,usb3=1     # drive adapter, bay 1
+qm set <vmid> -usb1 host=2-2,usb3=1     # drive adapter, bay 2
+qm set <vmid> -usb2 host=1-3            # D1 mini
+```
+
+Keep each device in the same physical port afterwards, since the mapping follows the port.
+USB passthrough changes need the VM to be shut down and started again (not just rebooted from
+inside Windows).
+
+Then check inside freeside, in PowerShell:
+
+```powershell
+Get-Disk | Select-Object Number, FriendlyName, BusType, Size
+```
+
+The 8 TB drives must show **BusType USB** with their real model names. If they show as
+`QEMU HARDDISK` (BusType SCSI or SATA), they're attached as virtual disks
+(`qm set ... -scsi1 /dev/disk/by-id/...`), and SMART can't reach them. Remove those disks
+from the VM and use USB passthrough instead.
+
+If a drive disconnects under load or `--list` shows CRC errors (199) rising with no cable
+problem, the emulated USB controller may not be handling the adapter's UAS mode well. The more
+robust fix is passing the m920q's whole USB controller through with PCIe passthrough, but that
+takes every USB port away from the host.
+
+### 3. Install the agent on freeside
+
+Copy the `agent` folder to freeside (e.g. `C:\DriveLights`) and run this in an **admin** PowerShell there:
 
 ```powershell
 .\install.ps1
@@ -91,7 +135,7 @@ Copy the `agent` folder to Neuromancer (e.g. `C:\DriveLights`) and run this in a
 This installs smartmontools if needed, creates a Python environment, writes `config.json`, and
 registers a `DriveLights` scheduled task. The task runs as SYSTEM at boot and restarts if it crashes.
 
-### 3. Pin the drives to their bays
+### 4. Pin the drives to their bays
 
 By default the first spinning drives smartctl finds (up to four) fill the bays in device order,
 which can change when you replug drives. To fix the order:
@@ -105,7 +149,7 @@ empty for now, e.g. `["ZR5ABC12", "ZR5DEF34", "", ""]`. A configured drive that 
 shows purple, so an unplugged drive stands out. Then restart the task:
 
 ```powershell
-Restart-ScheduledTask DriveLights
+Stop-ScheduledTask DriveLights; Start-ScheduledTask DriveLights
 ```
 
 `--list` also shows each drive's current health and the reasons, which is the quickest way to see
