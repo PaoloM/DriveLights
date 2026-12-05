@@ -109,5 +109,59 @@ class Activity(unittest.TestCase):
                          [c, None, dl.MISSING, None])
 
 
+class Tolerance(unittest.TestCase):
+    """A drive that can't be read shouldn't flash purple on a single failure."""
+
+    def setUp(self):
+        import importlib, sys, types
+        for name in ("psutil", "serial", "serial.tools", "serial.tools.list_ports"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+        self.dl = importlib.import_module("drivelights")
+        self.agent = self.dl.Agent.__new__(self.dl.Agent)
+        self.agent.cfg = {"temp_warn_c": 50, "temp_bad_c": 60}
+        self.agent.state = {"baselines": {}, "last_awake": {}}
+        self.agent.known, self.agent.failures, self.agent.shown = {}, {}, {}
+        self.drive = {"dev": "/dev/sdc", "index": 2, "serial": "T1", "model": "x"}
+        self.reply = None
+        self.dl.run_smartctl = lambda cfg, *args: self.reply
+
+    def check(self, present=True):
+        disks = {"PhysicalDrive2"} if present else set()
+        return self.agent.check_drive(self.drive, disks)[0]
+
+    def test_unreadable_but_present_is_asleep(self):
+        self.reply = None
+        self.assertEqual(self.check(present=True), "s")
+
+    def test_unreadable_and_gone_goes_unknown_after_three(self):
+        self.reply = drive(HEALTHY)
+        self.reply["serial_number"] = "T1"
+        self.assertEqual(self.check(), "o")
+        self.reply = None
+        self.assertEqual(self.check(present=False), "o")
+        self.assertEqual(self.check(present=False), "o")
+        self.assertEqual(self.check(present=False), "u")
+
+    def test_asleep_keeps_last_warning(self):
+        self.reply = drive(HEALTHY, temp=52)
+        self.assertEqual(self.check(), "w")
+        self.reply = None
+        self.assertEqual(self.check(present=True), "w")
+
+    def test_success_resets_failures(self):
+        self.reply = None
+        self.check(present=False)
+        self.check(present=False)
+        self.reply = drive(HEALTHY)
+        self.assertEqual(self.check(), "o")
+        self.reply = None
+        self.assertEqual(self.check(present=False), "o")
+
+    def test_different_serial_is_not_trusted(self):
+        self.reply = drive({**HEALTHY, 197: 9})
+        self.reply["serial_number"] = "OTHER"
+        self.assertNotEqual(self.check(), "b")
+
+
 if __name__ == "__main__":
     unittest.main()

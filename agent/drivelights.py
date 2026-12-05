@@ -54,6 +54,9 @@ DEFAULTS = {
 BAY_COUNT = 4
 # A configured bay whose drive isn't connected (shows purple, like an unreadable drive)
 MISSING = "missing"
+# A drive that can't be read, and that Windows no longer lists, only shows purple after
+# this many SMART checks in a row. Single failures happen, e.g. while a drive spins up.
+FAILURES_BEFORE_UNKNOWN = 3
 ACTIVITY_HZ = 20
 HEALTH_RESEND_S = 5
 # USB-serial chips found on D1 mini boards and clones: CH340, CP210x, FTDI
@@ -212,30 +215,80 @@ class Agent:
         self.bays = [None] * BAY_COUNT
         self.codes = ["-"] * BAY_COUNT
         self.lock = threading.Lock()
+        self.known = {}     # serial -> drive dict from the last time smartctl identified it
+        self.failures = {}  # serial -> failed reads in a row
+        self.shown = {}     # serial -> code currently shown
 
     def check_once(self):
         drives = discover(self.cfg)
+        for d in drives:
+            self.known[d["serial"]] = d
         bays = assign_bays(self.cfg, drives)
+        present = set(psutil.disk_io_counters(perdisk=True) or {})
         codes = []
         for i, drive in enumerate(bays):
             if drive is None:
                 codes.append("-")
                 continue
             if drive == MISSING:
-                codes.append("u")
-                log.info("bay %d: configured drive %s not found", i + 1, self.cfg["bays"][i])
-                continue
-            code, reasons = self.check_drive(drive)
+                # smartctl didn't list it this time. A sleeping drive behind some USB
+                # bridges doesn't answer identify, so try the last device it was seen on.
+                serial_no = self.cfg["bays"][i]
+                drive = self.known.get(serial_no)
+                if drive is None:
+                    code, reasons = self.tolerate(serial_no, None, ["never identified"])
+                    codes.append(code)
+                    log.info("bay %d %s: %s %s", i + 1, serial_no, code, "; ".join(reasons))
+                    continue
+                bays[i] = drive
+            code, reasons = self.check_drive(drive, present)
             codes.append(code)
-            log.info("bay %d %s %s: %s %s", i + 1, drive["model"], drive["serial"], code,
-                     "; ".join(reasons))
+            log.info("bay %d %s %s (%s): %s %s", i + 1, drive["model"], drive["serial"],
+                     drive["dev"], code, "; ".join(reasons))
         save_json(self.state_path, self.state)
         with self.lock:
             self.bays, self.codes = bays, codes
 
-    def check_drive(self, drive):
+    def tolerate(self, serial_no, present, reasons):
+        """Code for a drive that couldn't be read this time.
+
+        present: True if Windows still lists the disk, False if not, None if unknown.
+        """
+        n = self.failures.get(serial_no, 0) + 1
+        self.failures[serial_no] = n
+        if present:
+            # Windows still has the disk, so it's there; most likely asleep behind a
+            # USB bridge that won't answer until it spins up.
+            prev = self.state["last_awake"].get(serial_no, "o")
+            code = prev if prev in ("w", "b") else "s"
+            return code, reasons + [f"unreadable but present, treating as asleep ({n} in a row)"]
+        if n < FAILURES_BEFORE_UNKNOWN:
+            code = self.shown.get(serial_no, "-")
+            return code, reasons + [f"failed {n} of {FAILURES_BEFORE_UNKNOWN} before showing unknown"]
+        return "u", reasons + [f"failed {n} checks in a row"]
+
+    def check_drive(self, drive, present_disks=None):
+        code, reasons = self._check_drive(drive, present_disks)
+        self.shown[drive["serial"]] = code
+        return code, reasons
+
+    def _check_drive(self, drive, present_disks):
         data = run_smartctl(self.cfg, "-a", "-n", "standby", drive["dev"])
         serial_no = drive["serial"]
+        present = None
+        if present_disks is not None and drive["index"] is not None:
+            present = f"PhysicalDrive{drive['index']}" in present_disks
+
+        if data and not health.is_asleep(data):
+            got = str(data.get("serial_number", "")).strip()
+            if got and got != serial_no:
+                # The device names moved (a drive was added or removed): this is a
+                # different disk now. Rediscovery on the next check sorts it out.
+                self.known.pop(serial_no, None)
+                return self.tolerate(serial_no, None, [f"{drive['dev']} is now {got}"])
+        if data is None:
+            return self.tolerate(serial_no, present, ["smartctl could not read the drive"])
+
         baselines = self.state["baselines"]
         if data and not health.is_asleep(data):
             fresh = health.baseline_from(data)
@@ -245,13 +298,17 @@ class Agent:
         code, reasons = health.evaluate(
             data, baselines.get(serial_no, {}), self.cfg["temp_warn_c"], self.cfg["temp_bad_c"])
         last = self.state["last_awake"]
+        if code == "u":
+            # smartctl answered but returned no attributes: same treatment as no answer
+            return self.tolerate(serial_no, present, reasons)
         if code == "s":
             # A sleeping drive keeps showing its last warning, so problems don't hide.
             prev = last.get(serial_no, "o")
             if prev in ("w", "b"):
-                return prev, ["asleep; last check: " + prev]
-        elif code != "u":
+                code, reasons = prev, ["asleep; last check: " + prev]
+        else:
             last[serial_no] = code
+        self.failures[serial_no] = 0
         return code, reasons
 
     def smart_loop(self, stop):
