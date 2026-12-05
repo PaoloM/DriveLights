@@ -57,6 +57,8 @@ MISSING = "missing"
 # A drive that can't be read, and that Windows no longer lists, only shows purple after
 # this many SMART checks in a row. Single failures happen, e.g. while a drive spins up.
 FAILURES_BEFORE_UNKNOWN = 3
+# How often to look for added, removed or renumbered drives
+REDISCOVER_S = 3600
 ACTIVITY_HZ = 20
 HEALTH_RESEND_S = 5
 # USB-serial chips found on D1 mini boards and clones: CH340, CP210x, FTDI
@@ -98,7 +100,7 @@ def run_smartctl(cfg, *args):
     cmd = [cfg["smartctl"], "-j", *cfg["smartctl_args"], *args]
     try:
         out = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=60,
+            cmd, capture_output=True, text=True, timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -122,14 +124,18 @@ def physical_drive_index(dev):
     return ord(m.group(1)) - ord("a") if m else None
 
 
-def discover(cfg):
-    """Returns [{dev, index, serial, model, hdd}] for every drive smartctl can see."""
+def discover(cfg, wake=False):
+    """Returns [{dev, index, serial, model, hdd}] for every drive smartctl can see.
+
+    Sleeping drives are skipped unless wake is True: behind some USB bridges, asking a
+    sleeping drive to identify itself wakes it, or hangs until smartctl times out.
+    """
     scan = run_smartctl(cfg, "--scan")
     found = []
     for d in (scan or {}).get("devices") or []:
         dev = d.get("name", "")
-        info = run_smartctl(cfg, "-i", dev)
-        if not info:
+        info = run_smartctl(cfg, "-i", dev) if wake else run_smartctl(cfg, "-i", "-n", "standby", dev)
+        if not info or not info.get("serial_number"):
             continue
         found.append({
             "dev": dev,
@@ -167,13 +173,17 @@ class Display:
         return [p.device for p in serial.tools.list_ports.comports() if p.vid in SERIAL_VIDS]
 
     def connect(self):
-        for name in self.candidates():
+        names = self.candidates()
+        if not names:
+            self.complain("no USB serial port found (is the D1 mini passed through?)")
+        for name in names:
             try:
                 s = serial.Serial()
                 s.port, s.baudrate, s.timeout = name, 115200, 0.5
                 s.dtr = s.rts = False  # don't reset the board on open
                 s.open()
-            except serial.SerialException:
+            except serial.SerialException as e:
+                self.complain(f"can't open {name}: {e}")
                 continue
             time.sleep(2.5)  # in case it reset anyway
             s.reset_input_buffer()
@@ -184,9 +194,19 @@ class Display:
                     log.info("display found on %s: %s", name, reply)
                     self.port = s
                     self.send(f"L {int(self.cfg['brightness'])}")
+                    self.complained = None
                     return True
             s.close()
+            self.complain(f"{name} opened but didn't answer as DriveLights")
         return False
+
+    complained = None
+
+    def complain(self, why):
+        # Retries happen every 10 s: log each distinct problem once, not every time
+        if why != self.complained:
+            log.warning("display: %s", why)
+            self.complained = why
 
     def send(self, text):
         with self.lock:
@@ -216,13 +236,20 @@ class Agent:
         self.codes = ["-"] * BAY_COUNT
         self.lock = threading.Lock()
         self.known = {}     # serial -> drive dict from the last time smartctl identified it
+        self.discovered_at = -REDISCOVER_S
         self.failures = {}  # serial -> failed reads in a row
         self.shown = {}     # serial -> code currently shown
 
     def check_once(self):
-        drives = discover(self.cfg)
-        for d in drives:
-            self.known[d["serial"]] = d
+        # Identifying drives is slow and can wake them, so only do it when needed:
+        # at startup, when a configured drive hasn't been seen yet, and once an hour.
+        wanted = [s for s in self.cfg["bays"] if s]
+        stale = time.monotonic() - self.discovered_at > REDISCOVER_S
+        if not self.known or stale or not wanted or any(s not in self.known for s in wanted):
+            for d in discover(self.cfg):
+                self.known[d["serial"]] = d
+            self.discovered_at = time.monotonic()
+        drives = list(self.known.values())
         bays = assign_bays(self.cfg, drives)
         present = set(psutil.disk_io_counters(perdisk=True) or {})
         codes = []
